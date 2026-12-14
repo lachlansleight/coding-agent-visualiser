@@ -75,14 +75,26 @@ function touch(tile, ts) {
 
 // ---------------------------------------------------------------- store
 
+// Whether an event is an agent at work, and so reason to show a session we
+// do not have yet. Bookkeeping about a session (its repository's graph, its
+// transcript's housekeeping lines, its end) is not.
+function opensSession(ev) {
+  if (ev.source === 'hook') return ev.kind !== 'SessionEnd';
+  if (ev.source === 'proxy') return ev.kind === 'request' && !!ev.data?.tools && !!ev.data?.stream;
+  if (ev.source === 'transcript') return ev.kind === 'assistant';
+  return false;
+}
+
 export class Store {
   constructor() {
     this.sessions = new Map();
+    this.graphs = new Map(); // session id -> the latest git event for a session not on stage
     this.changed = 0; // bumped whenever the set of sessions changes
   }
 
   reset() {
     this.sessions.clear();
+    this.graphs.clear();
     this.changed++;
   }
 
@@ -233,13 +245,30 @@ export class Store {
   apply(ev) {
     if (!ev.session) return;
     const ts = ev.ts;
-    const s = this.session(ev.session, ts);
-    s.lastEvent = Math.max(s.lastEvent, ts);
+    let s = this.sessions.get(ev.session);
+    if (!s) {
+      // Only an agent doing something puts a session on the stage. News about
+      // one we are not showing (its repository changed, it ended) does not.
+      if (ev.source === 'git') this.keepGraph(ev);
+      if (!opensSession(ev)) return;
+      s = this.session(ev.session, ts);
+      const graph = this.graphs.get(s.id);
+      if (graph) this.onGit(s, graph.data || {}, graph.ts);
+      this.graphs.delete(s.id);
+    }
+    if (ev.source !== 'git' && ev.source !== 'forwarder') s.lastEvent = Math.max(s.lastEvent, ts);
     if (ev.source === 'hook') this.onHook(s, ev.kind, ev.data || {}, ts);
     else if (ev.source === 'proxy') this.onProxy(s, ev.kind, ev.data || {}, ts);
     else if (ev.source === 'stdout') this.onStdout(s, ev.data || {}, ts);
     else if (ev.source === 'transcript') this.onTranscript(s, ev.kind, ev.data || {}, ts);
     else if (ev.source === 'git') this.onGit(s, ev.data || {}, ts);
+  }
+
+  // The graph of a session we are not showing, in case it comes back.
+  keepGraph(ev) {
+    this.graphs.delete(ev.session);
+    this.graphs.set(ev.session, ev);
+    if (this.graphs.size > 200) this.graphs.delete(this.graphs.keys().next().value);
   }
 
   active(s, ts) {

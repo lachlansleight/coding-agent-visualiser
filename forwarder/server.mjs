@@ -215,8 +215,11 @@ function stopStdoutTail(id) {
 // ---------------------------------------------------------------- git graph
 
 // Each session's working folder is polled for its commit graph while the session
-// is active. A 'graph' event goes out only when the graph changes.
-const gitWatch = new Map(); // cwd -> { sessions: Map<session, sentSignature>, lastActive, busy }
+// is active. A 'graph' event goes out only when the graph changes, and only to
+// sessions that have done something lately: one that has ended or gone quiet is
+// dropped, and is sent the graph afresh if it comes back.
+const gitWatch = new Map(); // cwd -> { sessions: Map<session, { sent, lastActive }>, lastActive, busy }
+const GIT_SESSION_IDLE_MS = 10 * 60 * 1000;
 
 function git(cwd, args) {
   return new Promise((resolve) => {
@@ -228,8 +231,26 @@ function watchGit(cwd, session) {
   if (!cwd || !session) return;
   let w = gitWatch.get(cwd);
   if (!w) gitWatch.set(cwd, (w = { sessions: new Map(), lastActive: 0, busy: false }));
-  if (!w.sessions.has(session)) w.sessions.set(session, null);
-  w.lastActive = Date.now();
+  const now = Date.now();
+  const entry = w.sessions.get(session);
+  if (entry) entry.lastActive = now;
+  else w.sessions.set(session, { sent: null, lastActive: now });
+  w.lastActive = now;
+}
+
+function unwatchGit(session) {
+  sticky.delete(`git:${session}`);
+  for (const [cwd, w] of gitWatch) {
+    w.sessions.delete(session);
+    if (!w.sessions.size && !w.busy) gitWatch.delete(cwd);
+  }
+}
+
+function pruneGit(now) {
+  for (const [cwd, w] of [...gitWatch]) {
+    for (const [session, entry] of [...w.sessions]) if (now - entry.lastActive > GIT_SESSION_IDLE_MS) unwatchGit(session);
+    if (!w.sessions.size && !w.busy) gitWatch.delete(cwd);
+  }
 }
 
 async function pollGit(cwd) {
@@ -246,9 +267,9 @@ async function pollGit(cwd) {
       const [sha, parents, subject, time, refs] = line.split('\x1f');
       return { sha, parents: parents ? parents.split(' ') : [], subject, time: Number(time), refs: refs ? refs.split(', ') : [] };
     });
-    for (const [session, sent] of w.sessions) {
-      if (sent === signature) continue;
-      w.sessions.set(session, signature);
+    for (const [session, entry] of w.sessions) {
+      if (entry.sent === signature) continue;
+      entry.sent = signature;
       emit('git', 'graph', { cwd, branch, head, commits }, session, `git:${session}`);
     }
   } finally {
@@ -258,6 +279,7 @@ async function pollGit(cwd) {
 
 setInterval(() => {
   const now = Date.now();
+  pruneGit(now);
   for (const [cwd, w] of gitWatch) if (now - w.lastActive < 120000) pollGit(cwd);
 }, 3000).unref();
 
@@ -311,7 +333,8 @@ async function handleHook(req, res) {
   // more of their text than other events do.
   emit('hook', kind, clip(p, FILE_EDIT_TOOLS.has(p.tool_name) ? 120000 : 16000), p.session_id);
   if (p.transcript_path) tailTranscript(p.transcript_path, p.session_id);
-  if (p.cwd) {
+  if (kind === 'SessionEnd') unwatchGit(p.session_id);
+  else if (p.cwd) {
     watchGit(p.cwd, p.session_id);
     if (kind === 'PostToolUse' || kind === 'Stop' || kind === 'UserPromptSubmit') pollGit(p.cwd);
   }
