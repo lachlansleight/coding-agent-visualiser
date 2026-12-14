@@ -86,8 +86,9 @@ Without it, a command's output appears when the command finishes.
 ## Using the page
 
 - Each thing the agent does gets a tile that grows while it is happening and shrinks and fades afterwards. When a new turn starts, what is left of the last one fades out over ten seconds.
-- Content taller than its tile scrolls itself. Scroll a tile yourself to take over; click the "manual scroll" chip in its header to hand it back.
-- Every session is shown. The active one opens and the rest fold to a strip. Click a session's header to pin it open.
+- Files being written and shell commands are typed out: a command first, then a pause, then its output. An edit is replayed inside the file it was made to, with each changed place found, selected and retyped in turn. Typing speeds up when it has to, so that it is done while the tile is still large.
+- Other content taller than its tile scrolls itself. Scroll a tile yourself to take over; click the "manual scroll" chip in its header to hand it back.
+- Every session with something going on is shown. The active one opens and the rest fold to a strip. Click a session's header to pin it open. A session that has been idle for two minutes is hidden until it does something again.
 - The bar at the bottom has "expand all", how long a session stays open once opened, and a switch for the commit graph.
 - http://127.0.0.1:4517/log is a plain list of every event, for debugging.
 
@@ -103,7 +104,7 @@ Recordings contain your prompts, file contents and command output. Files named `
 
 ## Tuning
 
-Timings, tile sizes and limits are in `visualiser/config.js`: how fast each kind of tile rises and fades, how much room it asks for, how many tiles a session shows at once.
+Timings, tile sizes and limits are in `visualiser/config.js`: how fast each kind of tile rises and fades, how much room it asks for, how many tiles a session shows at once, how fast text is typed, and how long an idle session stays on screen.
 
 ## Changing the port
 
@@ -130,7 +131,7 @@ and stop the forwarder. `hooks:off` removes only the hooks this project added.
 |---|---|
 | `forwarder/server.mjs` | Receives hooks, proxies the API, tails transcripts and command output, watches git, serves the page |
 | `forwarder/tee.sh` | The helper behind live shell output |
-| `visualiser/` | The page: `model.js` turns events into tiles, `layout.js` arranges them, `render.js` draws them |
+| `visualiser/` | The page: `model.js` turns events into tiles, `layout.js` arranges them, `render.js` draws them, `typing.js` types out files, edits and shell output |
 | `viewer/` | The plain event log at `/log` |
 | `scripts/` | Recording, and switching the hooks and proxy settings on and off |
 | `claude-settings.json` | Settings file for sessions that should go through the proxy |

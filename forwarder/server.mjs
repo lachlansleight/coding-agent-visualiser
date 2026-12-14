@@ -296,6 +296,8 @@ function canRewrite(p) {
   return typeof command === 'string' && p.permission_mode !== 'auto' && !command.startsWith(TEE_PREFIX);
 }
 
+const FILE_EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write']);
+
 async function handleHook(req, res) {
   let p;
   try {
@@ -305,7 +307,9 @@ async function handleHook(req, res) {
     return;
   }
   const kind = p.hook_event_name || 'unknown';
-  emit('hook', kind, clip(p, 16000), p.session_id);
+  // Edits are replayed inside the file they were made to, so those keep much
+  // more of their text than other events do.
+  emit('hook', kind, clip(p, FILE_EDIT_TOOLS.has(p.tool_name) ? 120000 : 16000), p.session_id);
   if (p.transcript_path) tailTranscript(p.transcript_path, p.session_id);
   if (p.cwd) {
     watchGit(p.cwd, p.session_id);

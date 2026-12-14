@@ -1,9 +1,10 @@
 // Draws the store: sessions across the stage, a mosaic of tiles inside each,
 // and the commit graph in the rail. Runs once per animation frame.
-import { ENV, SIZE_STEPS, LIMITS, SCROLL_PASS_SHARE } from './config.js';
+import { ENV, SIZE_STEPS, LIMITS, SCROLL_PASS_SHARE, TYPE } from './config.js';
 import { levelOf, isGated, replyTextOf, commandOf, shellKindOf, toolLabel } from './model.js';
 import { Mosaic, layoutSessions, layoutGraph } from './layout.js';
 import { renderMarkdown, highlightLines } from './markdown.js';
+import { WritePlayer, ShellPlayer, EditPlayer } from './typing.js';
 import { esc, clamp, relPath, baseName, langOf, fmtDuration, fmtAgo, fmtCount, truncate } from './util.js';
 
 const GAP = 6; // space between tiles
@@ -11,6 +12,8 @@ const HEAD = 30; // session header height
 const STRIP = 34; // thickness of a collapsed session
 const ROW = 24; // commit graph row height
 const LANE = 14; // commit graph lane width
+const RESIZE_MS = 260; // a tile's eased resize, with a little over; matches .tile's transition
+const LEAVE_MS = 450; // a hidden session's fade-out; matches .session.leaving
 
 const sizeStep = (level) => {
   for (const [min, share] of SIZE_STEPS) if (level >= min) return share;
@@ -43,14 +46,24 @@ export class View {
   frame(now) {
     const dt = Math.min(120, now - (this.lastFrame || now));
     this.lastFrame = now;
-    const sessions = [...this.store.sessions.values()].sort((a, b) => a.firstSeen - b.firstSeen);
-
+    // A session that has gone quiet fades out, then gives up its place on the
+    // stage. It comes back the moment it does something.
     for (const [id, v] of this.views) {
-      if (!this.store.sessions.has(id)) {
+      const s = this.store.sessions.get(id);
+      const gone = !s || s.hidden;
+      if (gone && !v.leftAt) {
+        v.leftAt = now;
+        v.el.classList.add('leaving');
+      } else if (!gone && v.leftAt) {
+        v.leftAt = 0;
+        v.el.classList.remove('leaving');
+      }
+      if (v.leftAt && (!s || now - v.leftAt > LEAVE_MS)) {
         v.el.remove();
         this.views.delete(id);
       }
     }
+    const sessions = [...this.store.sessions.values()].filter((s) => !s.hidden || this.views.has(s.id)).sort((a, b) => a.firstSeen - b.firstSeen);
     for (const s of sessions) if (!this.views.has(s.id)) this.views.set(s.id, this.createSession(s));
     this.empty.hidden = sessions.length > 0;
 
@@ -108,6 +121,7 @@ export class View {
       isOpen: false,
       openedAt: 0,
       pinned: false,
+      leftAt: 0, // when it started fading out, having gone quiet
       headAt: 0,
       box: '',
     };
@@ -175,6 +189,7 @@ export class View {
       const tileBox = `${(r.x + GAP / 2).toFixed(1)},${(r.y + GAP / 2).toFixed(1)},${w.toFixed(1)},${h.toFixed(1)}`;
       const moved = tileBox !== tv.box;
       if (moved) {
+        tv.movedAt = now;
         tv.box = tileBox;
         tv.el.style.transform = `translate(${(r.x + GAP / 2).toFixed(1)}px, ${(r.y + GAP / 2).toFixed(1)}px)`;
         tv.el.style.width = w.toFixed(1) + 'px';
@@ -215,7 +230,10 @@ export class View {
         tv.metaAt = now;
         setText(tv.metaEl, tv.meta(now));
       }
-      this.autoScroll(tile, tv, now, gated, drew || moved);
+      // A resize is eased by CSS, so the body's height is not final until that has run.
+      const resized = now - tv.movedAt < RESIZE_MS;
+      if (tv.player) this.play(tile, tv, now, dt, gated, drew || resized);
+      else this.autoScroll(tile, tv, now, gated, drew || resized);
     }
   }
 
@@ -266,6 +284,7 @@ export class View {
       meta: null,
       visible: false,
       box: '',
+      movedAt: 0,
       manualEl: el.querySelector('.t-manual'),
       follow: false, // content is being written: stay with its last line
       stage: '',
@@ -275,6 +294,7 @@ export class View {
       maxScroll: 0,
       scrollSet: 0,
       pass: null, // the current top-to-bottom pass: { from, start }
+      player: null, // types the content out, for the tiles that do (see typing.js)
     };
 
     // Scrolling by hand takes the panel away from the auto-scroller. It is
@@ -317,15 +337,7 @@ export class View {
   // (SCROLL_PASS_SHARE), so the whole of it has gone by before the tile fades out.
   autoScroll(tile, tv, now, gated, changed) {
     const body = tv.bodyEl;
-    if (changed) {
-      tv.maxScroll = Math.max(0, body.scrollHeight - body.clientHeight);
-      const overflowing = tv.maxScroll > 1;
-      if (overflowing !== tv.overflowing) {
-        tv.overflowing = overflowing;
-        tv.el.classList.toggle('overflowing', overflowing);
-        if (!overflowing && tv.manual) this.handBack(tv);
-      }
-    }
+    if (changed) this.measureOverflow(tv);
     if (tv.manual || !tv.overflowing) return;
     let target;
     if (tv.follow) target = tv.maxScroll;
@@ -346,6 +358,40 @@ export class View {
     }
   }
 
+  measureOverflow(tv) {
+    const body = tv.bodyEl;
+    tv.maxScroll = Math.max(0, body.scrollHeight - body.clientHeight);
+    const overflowing = tv.maxScroll > 1;
+    if (overflowing !== tv.overflowing) {
+      tv.overflowing = overflowing;
+      tv.el.classList.toggle('overflowing', overflowing);
+      if (!overflowing && tv.manual) this.handBack(tv);
+    }
+  }
+
+  // Content that is typed out: the player is given the time it has left (the
+  // typing is to be done TYPE.share of the way through the tile's release) and
+  // says where the view should be, which is eased to unless it asks otherwise.
+  play(tile, tv, now, dt, gated, changed) {
+    const body = tv.bodyEl;
+    let timeLeft = Infinity; // still happening: no end in sight yet
+    if (!gated) {
+      let end = Math.max(tile.offAt, tile.holdUntil) + ENV[tile.env].release * TYPE.share;
+      if (tile.decayFrom) end = Math.min(end, tile.decayFrom + LIMITS.turnDecayMs * TYPE.share);
+      timeLeft = end - now;
+    }
+    const step = tv.player.frame(dt, timeLeft, { h: body.clientHeight, scroll: tv.scrollSet });
+    if (step.changed || changed) this.measureOverflow(tv);
+    if (tv.manual || step.target == null) return;
+    const target = clamp(step.target, 0, tv.maxScroll);
+    let next = step.snap ? target : tv.scrollSet + (target - tv.scrollSet) * (1 - Math.exp(-dt / TYPE.scrollEaseMs));
+    if (Math.abs(target - next) < 0.5) next = target;
+    if (next !== tv.scrollSet) {
+      tv.scrollSet = next;
+      body.scrollTop = next;
+    }
+  }
+
   drawTile(s, tile, tv, now) {
     const draw = DRAW[tile.kind] || DRAW.tool;
     const out = draw(s, tile, now, this.store);
@@ -359,11 +405,25 @@ export class View {
     tv.el.classList.toggle('sub', !!agent);
     tv.meta = typeof out.meta === 'function' ? out.meta : null;
     setText(tv.metaEl, typeof out.meta === 'function' ? out.meta(now) : out.meta || '');
-    tv.bodyEl.innerHTML = out.html;
+    let play = out.play;
+    if (play && tv.player?.key !== play.key) {
+      try {
+        tv.player = play.create(tv.bodyEl);
+        tv.player.key = play.key;
+      } catch (e) {
+        console.error('could not animate tile:', e);
+        play = null;
+      }
+    }
+    if (play) tv.player.update?.(play);
+    else {
+      tv.player = null;
+      tv.bodyEl.innerHTML = typeof out.html === 'function' ? out.html() : out.html;
+    }
     tv.need = out.need;
     tv.follow = out.scroll === 'follow';
     // New content in place of the old (not more of the same) starts again from the top.
-    const stage = out.stage || '';
+    const stage = play ? play.key : out.stage || '';
     if (tile.epoch !== tv.epoch || stage !== tv.stage) {
       tv.epoch = tile.epoch;
       tv.stage = stage;
@@ -480,6 +540,24 @@ function draftDiffHtml(oldText, newText, lang) {
   return `<div class="code diff">${oldText ? side(oldText, 'del', '-') : ''}${newText ? side(newText, 'add', '+') : ''}</div>`;
 }
 
+// An edit shown inside the file it was made to: each changed place is found,
+// selected and retyped in turn.
+function editOut(call, label, title, lang) {
+  const { structuredPatch: hunks, originalFile: original } = call.result;
+  const all = hunks.flatMap((h) => h.lines);
+  const added = all.filter((l) => l[0] === '+').length;
+  const removed = all.filter((l) => l[0] === '-').length;
+  return {
+    tone: 'edit',
+    label,
+    title,
+    meta: `+${added} −${removed}`,
+    need: needFor(all.length + hunks.length * 4 + 8, 22),
+    play: { key: `${call.id}:edit`, create: (body) => new EditPlayer(body, { original, hunks, lang }) },
+    html: () => patchHtml(hunks, lang), // if the replay cannot be built
+  };
+}
+
 const runningMeta = (call) => (now) => (call.state === 'running' || call.state === 'calling' ? fmtDuration(now - call.startedAt) : call.durationMs != null ? fmtDuration(call.durationMs) : '');
 
 function resultText(result) {
@@ -553,28 +631,28 @@ const DRAW = {
         need: needFor(count, 24),
       };
     }
+    const hunks = call.result?.structuredPatch;
+    const patched = Array.isArray(hunks) && hunks.length > 0;
     if (call.op === 'write') {
+      // Written over a file that was already there: shown as edits to that file.
+      if (patched && typeof call.result.originalFile === 'string') return editOut(call, 'Rewritten', title, lang);
       const content = input.content || '';
       const writing = call.state === 'calling';
       const created = call.result?.type === 'create';
-      return {
+      const out = {
         tone: 'create',
         label: writing ? 'Writing' : created ? 'New file' : call.result ? 'Rewritten' : 'Write',
         title,
         meta: `${linesOf(content)} lines`,
-        html: codeHtml(content, lang, 1, writing),
         need: needFor(linesOf(content), 24),
-        scroll: writing ? 'follow' : 'pass',
       };
+      // Seen being written by the model, it has been typed out once already and
+      // stays as it is. Arriving whole, it is typed out here.
+      if (writing || call.streamed) return { ...out, html: codeHtml(content, lang, 1, writing), scroll: writing ? 'follow' : 'pass' };
+      return { ...out, play: { key: `${call.id}:write`, create: (body) => new WritePlayer(body, { content, lang }) }, html: () => codeHtml(content, lang, 1, false) };
     }
     // edit
-    const hunks = call.result?.structuredPatch;
-    if (Array.isArray(hunks) && hunks.length) {
-      const all = hunks.flatMap((h) => h.lines);
-      const added = all.filter((l) => l[0] === '+').length;
-      const removed = all.filter((l) => l[0] === '-').length;
-      return { tone: 'edit', label: 'Edit', title, meta: `+${added} −${removed}`, html: patchHtml(hunks, lang), need: needFor(all.length + hunks.length, 22), stage: 'patch' };
-    }
+    if (patched) return editOut(call, 'Edit', title, lang);
     const oldText = input.old_string || '';
     const newText = input.new_string || '';
     return {
@@ -599,6 +677,7 @@ const DRAW = {
     if (!output && call.error) output = call.error;
     const exit = /^Exit code (\d+)/.exec(call.error || '');
     if (exit && output === call.error) output = output.replace(/^Exit code \d+\n?/, '');
+    output = output.replace(/\r/g, '');
     const failed = call.state === 'failed';
     const meta = runningMeta(call);
     return {
@@ -606,9 +685,16 @@ const DRAW = {
       label: `Shell · ${kind}`,
       title: call.input?.description || '',
       meta: (now) => [failed ? (exit ? `exit ${exit[1]}` : 'failed') : '', meta(now)].filter(Boolean).join(' · '),
-      html: `<div class="cmd"><span class="ps">$</span> ${esc(command)}</div>` + (output ? `<pre class="out">${esc(output.replace(/\r/g, ''))}</pre>` : ''),
       need: needFor(linesOf(command) + linesOf(output) + 1, 18),
-      scroll: call.live && call.state === 'running' ? 'follow' : 'pass',
+      play: {
+        key: `${call.id}:shell`,
+        create: (body) => new ShellPlayer(body),
+        command,
+        output,
+        typedLive: !!call.streamed, // the model was seen writing the command
+        running: call.state === 'running' || call.state === 'calling',
+      },
+      html: () => `<div class="cmd"><span class="ps">$</span> ${esc(command)}</div>` + (output ? `<pre class="out">${esc(output)}</pre>` : ''),
     };
   },
 

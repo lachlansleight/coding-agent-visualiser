@@ -33,6 +33,25 @@ export const SIZE_STEPS = [
 // finishes it sooner, while the tile is still large.
 export const SCROLL_PASS_SHARE = 0.8;
 
+// Files being written, edits and shell tiles are typed out rather than shown
+// all at once. Typing runs at the speeds below when there is time to spare,
+// and faster when that is what it takes to finish inside the tile's envelope.
+export const TYPE = {
+  share: 0.55, // typing is done by this share of the tile's release, while the tile is still large
+  cps: 45, // file text, characters a second
+  commandCps: 80, // a shell command
+  commandMaxMs: 2500, // a long command is typed faster, to take no longer than this
+  outputCps: 400, // shell output
+  pauseMs: 600, // between a command and its output
+  liveCatchUpMs: 300, // output arriving from a running command is shown within this
+  leadMs: 200, // a beat before the first keystroke
+  scrollMs: 700, // moving to the next edited place in a file
+  selectMs: 450, // sweeping the selection over text about to be replaced
+  holdMs: 400, // rest after each edit
+  maxFixedSpeed: 4, // scrolls, selections and pauses are never hurried by more than this
+  scrollEaseMs: 110, // how closely the view keeps up with the caret
+};
+
 export const LIMITS = {
   maxTilesPerSession: 10, // older quiet tiles are hurried out beyond this
   minGateMs: 500, // even an instant event keeps its tile lit this long
@@ -40,11 +59,14 @@ export const LIMITS = {
   weightEaseMs: 220, // how quickly tiles grow and shrink
   openEaseMs: 260, // how quickly sessions open and close
   activeWindowMs: 2500, // a session that did something this recently stays open
+  sessionHideMs: 120 * 1000, // hide a session that has had nothing going on for this long
   sessionIdleMs: 15 * 60 * 1000, // forget a session with no events for this long
   sessionEndedMs: 90 * 1000, // forget an ended session after this long
   replyChars: 20000,
   outputChars: 12000,
   codeLines: 400,
+  editFileLines: 1500, // an edited file longer than this shows only the parts around its edits
+  editContextLines: 40, // how much of the file to keep either side of an edit when it does
   commitSubjectChars: 50,
 };
 

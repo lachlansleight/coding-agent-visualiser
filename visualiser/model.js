@@ -98,6 +98,8 @@ export class Store {
         lastEvent: ts,
         lastActivity: ts,
         ended: false,
+        quietSince: ts, // the last moment anything was going on
+        hidden: false, // quiet for long enough to be taken off the stage
         hasProxy: false,
         phase: { name: 'idle', detail: '', since: ts },
         turnStart: 0,
@@ -242,7 +244,18 @@ export class Store {
 
   active(s, ts) {
     s.lastActivity = Math.max(s.lastActivity, ts);
+    s.quietSince = Math.max(s.quietSince, ts);
     s.ended = false;
+  }
+
+  // Whether anything is going on: a turn under way, a tool call or stream
+  // still open, or a subagent still running.
+  busy(s) {
+    if (s.ended) return false;
+    if (s.turnStart && !s.turnEnd) return true;
+    for (const tile of s.tiles.values()) if (tile.gates.size) return true;
+    for (const agent of s.agents.values()) if (!agent.done) return true;
+    return false;
   }
 
   phase(s, name, detail, ts) {
@@ -350,7 +363,12 @@ export class Store {
         for (const gate of [...tile.gates]) closeGate(tile, gate, ts);
       }
     } else if (kind === 'Notification') {
-      this.phase(s, 'needs you', d.message || d.title || '', ts);
+      // "Waiting for your input" is the agent sitting idle, which is also the
+      // only sign that a turn ended when it was interrupted (no Stop is sent).
+      if (d.notification_type === 'idle_prompt' || /waiting for your input/i.test(d.message || '')) {
+        if (s.turnStart && !s.turnEnd) s.turnEnd = ts;
+        this.phase(s, 'idle', '', ts);
+      } else this.phase(s, 'needs you', d.message || d.title || '', ts);
     } else if (kind === 'SessionEnd') {
       s.ended = true;
       this.phase(s, 'ended', '', ts);
@@ -464,6 +482,7 @@ export class Store {
       } else if (block.toolId && d.delta === 'input_json_delta') {
         const call = s.tools.get(block.toolId);
         if (!call || call.state !== 'calling') return;
+        call.streamed = true; // its input was seen being written
         call.buffer += d.text || '';
         const parsed = parsePartialObject(call.buffer);
         call.input = parsed.fields;
@@ -567,6 +586,12 @@ export class Store {
         this.sessions.delete(id);
         this.changed++;
         continue;
+      }
+      if (this.busy(s)) s.quietSince = now;
+      const hidden = now - s.quietSince > LIMITS.sessionHideMs;
+      if (hidden !== s.hidden) {
+        s.hidden = hidden;
+        this.changed++;
       }
       for (const [key, tile] of s.tiles) {
         if (!isGated(tile, now) && levelOf(tile, now) <= 0.0005) s.tiles.delete(key);
