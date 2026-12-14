@@ -50,6 +50,8 @@ export const TYPE = {
   holdMs: 400, // rest after each edit
   maxFixedSpeed: 4, // scrolls, selections and pauses are never hurried by more than this
   scrollEaseMs: 110, // how closely the view keeps up with the caret
+  frontAt: 0.75, // the line being typed sits this far down the tile, until the text is nearly all there
+  tailEaseMs: 180, // how quickly the room under it opens and closes
 };
 
 export const LIMITS = {

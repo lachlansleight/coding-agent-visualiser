@@ -3,12 +3,15 @@
 // file it was made to. Each player owns its tile's body and is stepped once a
 // frame with the time it has left; see View.play in render.js.
 //
-//   frame(dt, timeLeft, view) -> { changed, target, snap }
+//   frame(dt, timeLeft, view) -> { changed, target, snap, ahead }
 //
 // `timeLeft` is how long until the typing should be finished (Infinity while
 // the thing is still happening). `target` is where the body should be scrolled
 // to: a position, Infinity for the end, or null to leave it alone. `snap` asks
-// for exactly that position instead of easing towards it.
+// for exactly that position instead of easing towards it. `ahead` is roughly
+// how much height is still to be typed below the last line (Infinity when
+// there is no telling); the view keeps that much room there, up to a limit,
+// so the typing is not on the tile's bottom edge until the text runs out.
 import { TYPE, LIMITS } from './config.js';
 import { highlightLines } from './markdown.js';
 import { esc } from './util.js';
@@ -168,14 +171,14 @@ export class WritePlayer {
     return this.rows[i];
   }
 
-  frame(dt, timeLeft) {
+  frame(dt, timeLeft, view) {
     if (this.finished) return { changed: false, target: Infinity };
     const tl = this.timeline;
     tl.advance(dt, timeLeft);
     const chars = tl.done ? this.total : tl.step.kind === 'type' ? Math.floor(tl.t * this.total) : 0;
-    if (chars === this.shown && !tl.done) return { changed: false, target: Infinity };
-    this.shown = chars;
     const last = this.lines.length - 1;
+    if (chars === this.shown && !tl.done) return { changed: false, target: Infinity, ahead: (last - this.line) * view.line };
+    this.shown = chars;
     while (this.line < last && chars > this.before + this.lengths[this.line]) {
       this.row(this.line).innerHTML = rowsOf(this.lines[this.line])[0] || ' ';
       this.before += this.lengths[this.line] + 1;
@@ -189,7 +192,7 @@ export class WritePlayer {
     } else {
       this.row(this.line).innerHTML = rowsOf([...slice(chunks, 0, chars - this.before), CARET])[0];
     }
-    return { changed: true, target: Infinity };
+    return { changed: true, target: Infinity, ahead: this.finished ? 0 : (last - this.line) * view.line };
   }
 }
 
@@ -230,7 +233,7 @@ export class ShellPlayer {
     this.running = running;
   }
 
-  frame(dt, timeLeft) {
+  frame(dt, timeLeft, view) {
     const cmdLen = this.command.length;
     const outLen = this.output.length;
     const cmdRate = Math.max(TYPE.commandCps, (cmdLen / TYPE.commandMaxMs) * 1000) / 1000; // characters a millisecond
@@ -273,7 +276,9 @@ export class ShellPlayer {
       this.outCaret.hidden = carets !== 'out';
       changed = true;
     }
-    return { changed, target: Infinity };
+    // A running command may print any amount more; a finished one, what is left of its output.
+    const ahead = this.running ? Infinity : outShown < outLen ? countBreaks(this.output.slice(outShown)) * view.line : 0;
+    return { changed, target: Infinity, ahead };
   }
 }
 

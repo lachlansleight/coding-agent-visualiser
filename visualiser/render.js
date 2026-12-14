@@ -233,7 +233,7 @@ export class View {
       // A resize is eased by CSS, so the body's height is not final until that has run.
       const resized = now - tv.movedAt < RESIZE_MS;
       if (tv.player) this.play(tile, tv, now, dt, gated, drew || resized);
-      else this.autoScroll(tile, tv, now, gated, drew || resized);
+      else this.autoScroll(tile, tv, now, dt, gated, drew || resized);
     }
   }
 
@@ -295,6 +295,8 @@ export class View {
       scrollSet: 0,
       pass: null, // the current top-to-bottom pass: { from, start }
       player: null, // types the content out, for the tiles that do (see typing.js)
+      tail: 0, // room kept under text that is still being typed, in pixels
+      tailEasing: false,
     };
 
     // Scrolling by hand takes the panel away from the auto-scroller. It is
@@ -335,9 +337,11 @@ export class View {
   // being written the tile stays with the newest line. Otherwise it makes one
   // pass from where it is to the end, spread over most of the tile's release
   // (SCROLL_PASS_SHARE), so the whole of it has gone by before the tile fades out.
-  autoScroll(tile, tv, now, gated, changed) {
+  autoScroll(tile, tv, now, dt, gated, changed) {
     const body = tv.bodyEl;
-    if (changed) this.measureOverflow(tv);
+    // a file seen being written by the model is typing too, with no telling how much is to come
+    const tailed = this.tail(tv, tv.follow && gated && tile.kind === 'file' ? Infinity : 0, dt);
+    if (changed || tailed) this.measureOverflow(tv);
     if (tv.manual || !tv.overflowing) return;
     let target;
     if (tv.follow) target = tv.maxScroll;
@@ -356,6 +360,26 @@ export class View {
       tv.scrollSet = target;
       body.scrollTop = target;
     }
+  }
+
+  // Leaves room under text that is still being typed, so that its newest line
+  // sits TYPE.frontAt of the way down the tile instead of on the bottom edge.
+  // `ahead` is the height still to come: the room is never more than that, so
+  // the last lines run on down and the finished text fills the tile.
+  tail(tv, ahead, dt) {
+    const wanted = Math.min(tv.bodyEl.clientHeight * (1 - TYPE.frontAt), ahead);
+    if (wanted === tv.tail) return false;
+    // A line or two of difference is the typing itself and is kept in step
+    // with it; anything bigger (typing starting or stopping) is eased.
+    if (Math.abs(wanted - tv.tail) > tv.fontSize * 3) tv.tailEasing = true;
+    let next = tv.tailEasing ? tv.tail + (wanted - tv.tail) * (1 - Math.exp(-dt / TYPE.tailEaseMs)) : wanted;
+    if (Math.abs(wanted - next) < 0.5) {
+      next = wanted;
+      tv.tailEasing = false;
+    }
+    tv.tail = next;
+    tv.bodyEl.style.setProperty('--tail', next.toFixed(1) + 'px');
+    return true;
   }
 
   measureOverflow(tv) {
@@ -380,11 +404,15 @@ export class View {
       if (tile.decayFrom) end = Math.min(end, tile.decayFrom + LIMITS.turnDecayMs * TYPE.share);
       timeLeft = end - now;
     }
-    const step = tv.player.frame(dt, timeLeft, { h: body.clientHeight, scroll: tv.scrollSet });
-    if (step.changed || changed) this.measureOverflow(tv);
+    const step = tv.player.frame(dt, timeLeft, { h: body.clientHeight, scroll: tv.scrollSet, line: tv.fontSize * 1.42 });
+    const tailed = this.tail(tv, step.ahead || 0, dt);
+    if (step.changed || changed || tailed) this.measureOverflow(tv);
     if (tv.manual || step.target == null) return;
     const target = clamp(step.target, 0, tv.maxScroll);
     let next = step.snap ? target : tv.scrollSet + (target - tv.scrollSet) * (1 - Math.exp(-dt / TYPE.scrollEaseMs));
+    // Following the end of fast output, the easing must not fall far behind,
+    // or the newest line slides back down towards the bottom edge.
+    if (step.target === Infinity) next = Math.max(next, target - tv.fontSize * 0.8);
     if (Math.abs(target - next) < 0.5) next = target;
     if (next !== tv.scrollSet) {
       tv.scrollSet = next;
